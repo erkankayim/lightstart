@@ -6,14 +6,18 @@ import { Application } from 'pixi.js';
 import { GameConfig } from './config/GameConfig.js';
 import { AssetLoader } from './utils/AssetLoader.js';
 import { InputManager } from './systems/InputManager.js';
+import { UpgradeManager } from './systems/UpgradeManager.js';
 import { GameScene } from './scenes/GameScene.js';
+import { UpgradeMenuScene } from './scenes/UpgradeMenuScene.js';
 
 export class Game {
   constructor() {
     this.app = null;
     this.assetLoader = null;
     this.inputManager = null;
+    this.upgradeManager = null;
     this.currentScene = null;
+    this.gameLoopStarted = false;
   }
 
   async init() {
@@ -36,12 +40,21 @@ export class Game {
     // Initialize systems
     this.assetLoader = new AssetLoader();
     this.inputManager = new InputManager(this.app);
+    this.upgradeManager = new UpgradeManager();
 
     // Load assets
     await this.loadAssets();
 
-    // Start game
-    this.startGame();
+    // Start with upgrade menu
+    this.showUpgradeMenu();
+
+    // Start game loop
+    if (!this.gameLoopStarted) {
+      this.app.ticker.add((ticker) => {
+        this.update(ticker.deltaTime);
+      });
+      this.gameLoopStarted = true;
+    }
   }
 
   async loadAssets() {
@@ -59,50 +72,51 @@ export class Game {
     }
   }
 
-  startGame() {
-    // Create main game scene
-    this.currentScene = new GameScene(
-      this.app,
-      this.assetLoader,
-      this.inputManager
-    );
-
-    this.app.stage.addChild(this.currentScene);
-
-    // Start game loop
-    this.app.ticker.add((ticker) => {
-      this.update(ticker.deltaTime);
-    });
-
-    // Handle restart
-    window.addEventListener('keydown', (e) => {
-      if (e.code === 'KeyR' && this.currentScene.gameOver) {
-        this.restartGame();
-      }
-    });
-  }
-
-  update(delta) {
-    if (this.currentScene) {
-      this.currentScene.update(delta);
-    }
-  }
-
-  restartGame() {
+  showUpgradeMenu() {
     // Remove old scene
     if (this.currentScene) {
       this.app.stage.removeChild(this.currentScene);
       this.currentScene.destroy();
     }
 
-    // Create new scene
-    this.currentScene = new GameScene(
+    // Create upgrade menu
+    this.currentScene = new UpgradeMenuScene(
       this.app,
-      this.assetLoader,
-      this.inputManager
+      this.upgradeManager,
+      () => this.startMission()
     );
 
     this.app.stage.addChild(this.currentScene);
+  }
+
+  startMission() {
+    // Remove old scene
+    if (this.currentScene) {
+      this.app.stage.removeChild(this.currentScene);
+      this.currentScene.destroy();
+    }
+
+    // Create game scene
+    this.currentScene = new GameScene(
+      this.app,
+      this.assetLoader,
+      this.inputManager,
+      this.upgradeManager,
+      () => this.onMissionComplete()
+    );
+
+    this.app.stage.addChild(this.currentScene);
+  }
+
+  onMissionComplete() {
+    // Return to upgrade menu after mission
+    this.showUpgradeMenu();
+  }
+
+  update(delta) {
+    if (this.currentScene && this.currentScene.update) {
+      this.currentScene.update(delta);
+    }
   }
 
   destroy() {

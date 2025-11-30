@@ -6,20 +6,25 @@ import { Container, Graphics, Text } from 'pixi.js';
 import { GameConfig } from '../config/GameConfig.js';
 import { Player } from '../entities/Player.js';
 import { Enemy } from '../entities/Enemy.js';
+import { Boss } from '../entities/Boss.js';
 import { Bullet } from '../entities/Bullet.js';
+import { PhotonCore } from '../entities/PhotonCore.js';
 import { ParticleSystem } from '../systems/ParticleSystem.js';
 
 export class GameScene extends Container {
-  constructor(app, assetLoader, inputManager) {
+  constructor(app, assetLoader, inputManager, upgradeManager, onGameOver) {
     super();
 
     this.app = app;
     this.assetLoader = assetLoader;
     this.inputManager = inputManager;
+    this.upgradeManager = upgradeManager;
+    this.onGameOver = onGameOver;
 
     this.bullets = [];
     this.enemies = [];
-    this.photonCores = 0;
+    this.photonCoreItems = [];
+    this.photonCoresCollected = 0;
     this.score = 0;
     this.wave = 1;
 
@@ -28,6 +33,12 @@ export class GameScene extends Container {
 
     this.lastWaveSpawn = 0;
     this.gameOver = false;
+
+    // Time slow effect
+    this.timeScale = 1.0;
+    this.temporalFreezeActive = false;
+    this.temporalFreezeDuration = 3000;
+    this.temporalFreezeEndTime = 0;
 
     this.init();
   }
@@ -47,6 +58,12 @@ export class GameScene extends Container {
       this.assetLoader,
       this.inputManager
     );
+
+    // Apply upgrades to player
+    if (this.upgradeManager) {
+      this.upgradeManager.applyUpgradesToPlayer(this.player);
+    }
+
     this.addChild(this.player);
 
     // Create UI
@@ -149,6 +166,20 @@ export class GameScene extends Container {
     this.waveText.y = 50;
     this.ui.addChild(this.waveText);
 
+    // Photon cores text
+    this.photonCoreText = new Text({
+      text: 'PHOTON CORES: 0',
+      style: {
+        fontFamily: 'Courier New',
+        fontSize: 18,
+        fill: 0xff00ff,
+        stroke: { color: 0x000000, width: 2 }
+      }
+    });
+    this.photonCoreText.x = this.app.screen.width - 200;
+    this.photonCoreText.y = 80;
+    this.ui.addChild(this.photonCoreText);
+
     this.addChild(this.ui);
   }
 
@@ -182,8 +213,17 @@ export class GameScene extends Container {
   update(delta) {
     if (this.gameOver) return;
 
+    // Handle temporal freeze
+    this.handleTemporalFreeze();
+
+    // Handle gravity pulse
+    this.handleGravityPulse();
+
+    // Apply time scale
+    const scaledDelta = delta * this.timeScale;
+
     // Update player
-    this.player.update(delta, this.app.screen);
+    this.player.update(scaledDelta, this.app.screen);
 
     // Handle shooting
     if (this.inputManager.isShootPressed() && this.player.canShoot()) {
@@ -193,7 +233,7 @@ export class GameScene extends Container {
     // Update bullets
     for (let i = this.bullets.length - 1; i >= 0; i--) {
       const bullet = this.bullets[i];
-      bullet.update(delta);
+      bullet.update(scaledDelta);
 
       // Remove inactive bullets
       if (!bullet.active || this.isOffScreen(bullet)) {
@@ -203,10 +243,29 @@ export class GameScene extends Container {
       }
     }
 
+    // Update photon cores
+    for (let i = this.photonCoreItems.length - 1; i >= 0; i--) {
+      const core = this.photonCoreItems[i];
+      const collected = core.update(scaledDelta, this.player);
+
+      if (collected) {
+        this.photonCoresCollected += core.value;
+        this.particleSystem.createPhotonEffect(
+          core.position.x,
+          core.position.y,
+          this.player.position.x,
+          this.player.position.y
+        );
+        this.removeChild(core);
+        this.photonCoreItems.splice(i, 1);
+        core.destroy();
+      }
+    }
+
     // Update enemies
     for (let i = this.enemies.length - 1; i >= 0; i--) {
       const enemy = this.enemies[i];
-      enemy.update(delta);
+      enemy.update(scaledDelta);
 
       // Check collision with player
       if (enemy.checkCollision(this.player, 25)) {
@@ -226,7 +285,9 @@ export class GameScene extends Container {
       for (let j = this.bullets.length - 1; j >= 0; j--) {
         const bullet = this.bullets[j];
         if (enemy.checkCollision(bullet, 15)) {
-          const destroyed = enemy.takeDamage(bullet.damage);
+          // Apply damage with multiplier
+          const damage = bullet.damage * (this.player.damageMultiplier || 1);
+          const destroyed = enemy.takeDamage(damage);
 
           // Remove bullet
           this.removeChild(bullet);
@@ -241,6 +302,10 @@ export class GameScene extends Container {
               enemy.config.size,
               enemy.config.color
             );
+
+            // Spawn photon cores
+            this.spawnPhotonCores(enemy.position.x, enemy.position.y, enemy.scoreValue);
+
             this.removeChild(enemy);
             this.enemies.splice(i, 1);
             enemy.destroy();
@@ -251,7 +316,7 @@ export class GameScene extends Container {
     }
 
     // Update particle system
-    this.particleSystem.update(delta);
+    this.particleSystem.update(scaledDelta);
 
     // Update star energy
     this.updateStarEnergy(delta);
@@ -292,16 +357,59 @@ export class GameScene extends Container {
   }
 
   spawnWave() {
-    const enemiesPerWave = 5 + this.wave * 2;
+    // Check for boss wave
+    if (this.wave > 0 && this.wave % 10 === 0) {
+      this.spawnBoss();
+    } else {
+      const enemiesPerWave = 5 + this.wave * 2;
 
-    for (let i = 0; i < enemiesPerWave; i++) {
-      setTimeout(() => {
-        this.spawnEnemy();
-      }, i * 200);
+      for (let i = 0; i < enemiesPerWave; i++) {
+        setTimeout(() => {
+          this.spawnEnemy();
+        }, i * 200);
+      }
     }
 
     this.wave++;
     this.lastWaveSpawn = Date.now();
+  }
+
+  spawnBoss() {
+    const boss = new Boss(
+      this.app.screen.width / 2,
+      -100,
+      this.assetLoader
+    );
+
+    boss.setTarget(this.player);
+    this.enemies.push(boss);
+    this.addChild(boss);
+
+    // Show boss warning
+    this.showBossWarning();
+  }
+
+  showBossWarning() {
+    const warning = new Text({
+      text: '⚠️ TITAN CORE APPROACHING ⚠️',
+      style: {
+        fontFamily: 'Courier New',
+        fontSize: 36,
+        fill: 0xff0000,
+        stroke: { color: 0x000000, width: 4 }
+      }
+    });
+
+    warning.anchor.set(0.5);
+    warning.x = this.app.screen.width / 2;
+    warning.y = this.app.screen.height / 2;
+
+    this.addChild(warning);
+
+    // Remove warning after 3 seconds
+    setTimeout(() => {
+      this.removeChild(warning);
+    }, 3000);
   }
 
   spawnEnemy() {
@@ -375,6 +483,7 @@ export class GameScene extends Container {
 
     this.scoreText.text = `SCORE: ${this.score}`;
     this.waveText.text = `WAVE: ${this.wave}`;
+    this.photonCoreText.text = `PHOTON CORES: ${this.photonCoresCollected}`;
   }
 
   updateStarVisuals() {
@@ -401,15 +510,90 @@ export class GameScene extends Container {
     );
   }
 
+  spawnPhotonCores(x, y, enemyValue) {
+    // Spawn 1-3 photon cores based on enemy value
+    const count = Math.min(3, Math.floor(enemyValue / 10) + 1);
+
+    for (let i = 0; i < count; i++) {
+      const core = new PhotonCore(x, y, 1);
+      this.photonCoreItems.push(core);
+      this.addChild(core);
+    }
+  }
+
+  handleTemporalFreeze() {
+    const now = Date.now();
+
+    // Check if temporal freeze is active
+    if (this.temporalFreezeActive) {
+      if (now >= this.temporalFreezeEndTime) {
+        this.temporalFreezeActive = false;
+        this.timeScale = 1.0;
+      }
+      return;
+    }
+
+    // Activate temporal freeze
+    if (this.inputManager.isSpecialAbilityPressed() && this.player.useTemporalFreeze()) {
+      this.temporalFreezeActive = true;
+      this.temporalFreezeEndTime = now + this.temporalFreezeDuration;
+      this.timeScale = 0.3; // Slow to 30%
+
+      // Visual effect
+      this.particleSystem.createExplosion(
+        this.player.position.x,
+        this.player.position.y,
+        100,
+        0x00ffff
+      );
+    }
+  }
+
+  handleGravityPulse() {
+    if (!this.inputManager.isSpecialAbilityPressed()) return;
+    if (!this.player.useGravityPulse()) return;
+
+    const pulseRadius = 200;
+    const pushForce = 500;
+
+    // Push all enemies away
+    this.enemies.forEach(enemy => {
+      const dx = enemy.position.x - this.player.position.x;
+      const dy = enemy.position.y - this.player.position.y;
+      const distance = Math.sqrt(dx * dx + dy * dy);
+
+      if (distance < pulseRadius && distance > 0) {
+        const force = (1 - distance / pulseRadius) * pushForce;
+        const angle = Math.atan2(dy, dx);
+
+        enemy.position.x += Math.cos(angle) * force;
+        enemy.position.y += Math.sin(angle) * force;
+      }
+    });
+
+    // Visual effect
+    this.particleSystem.createExplosion(
+      this.player.position.x,
+      this.player.position.y,
+      pulseRadius,
+      0xff00ff
+    );
+  }
+
   handleGameOver() {
     this.gameOver = true;
 
+    // Save photon cores to upgrade manager
+    if (this.upgradeManager) {
+      this.upgradeManager.addPhotonCores(this.photonCoresCollected);
+    }
+
     const gameOverText = new Text({
-      text: `GAME OVER\n\nSCORE: ${this.score}\nWAVE: ${this.wave}\n\nPress R to Restart`,
+      text: `MISSION COMPLETE\n\nSCORE: ${this.score}\nWAVE: ${this.wave}\nPHOTON CORES: ${this.photonCoresCollected}\n\nPress ENTER to continue`,
       style: {
         fontFamily: 'Courier New',
-        fontSize: 36,
-        fill: 0xff0000,
+        fontSize: 32,
+        fill: 0x00ffff,
         align: 'center',
         stroke: { color: 0x000000, width: 4 }
       }
@@ -420,6 +604,16 @@ export class GameScene extends Container {
     gameOverText.y = this.app.screen.height / 2;
 
     this.addChild(gameOverText);
+
+    // Handle continue
+    this.gameOverHandler = (e) => {
+      if (e.code === 'Enter' && this.onGameOver) {
+        window.removeEventListener('keydown', this.gameOverHandler);
+        this.onGameOver();
+      }
+    };
+
+    window.addEventListener('keydown', this.gameOverHandler);
   }
 
   destroy(options) {
